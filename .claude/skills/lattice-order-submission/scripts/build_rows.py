@@ -1,0 +1,348 @@
+"""Build paste-ready submitter-sheet rows for the file tabs of one order.
+
+Read-only: reads S3 through the aws CLI (profile biohub by default) and the
+file_extract TSVs; never writes to production.
+
+  python3 -I build_rows.py library|fastq|sets|matrix|mfs \
+      --order-uri s3://czi-novogene/<lab-folder>/<order>/ --lab <lab> \
+      --header header.txt -o out.tsv [--fastq-tsv X] [--h5-tsv X] [options]
+
+--header is the tab's header row as the user pasted it (tab-separated, one line).
+Rows are filled by column name in that order, from `aliases` on; #skip,
+#response, #response_time and uuid are dropped. The paste cell is printed.
+
+Inputs per subcommand:
+  library  S3 only (resolved_run.txt per GroupID)
+  fastq    --fastq-tsv (file_extract fastq output) + head-object checksums
+  sets     --fastq-tsv
+  matrix   --h5-tsv (file_extract h5 output) + head-object + star/Log.out;
+           needs --genome-assembly and --reference
+  mfs      --h5-tsv (matrix aliases only)
+
+Any failed check stops the run (exit 1) without writing; cell counts of 150k+
+are only warned about.
+"""
+import argparse, csv, json, re, subprocess, sys, tempfile, os
+from collections import OrderedDict
+
+ORDER_RE = re.compile(r'^s3://([^/]+)/(.+?)/?$')
+
+
+def die(msg):
+    print('STOP:', msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def aws(args, profile):
+    r = subprocess.run(['aws', *args, '--profile', profile], capture_output=True, text=True)
+    if r.returncode:
+        die(f'aws {" ".join(args[:3])} failed: {r.stderr.strip()[:300]}')
+    return r.stdout
+
+
+class Order:
+    def __init__(self, uri, profile):
+        m = ORDER_RE.match(uri)
+        if not m:
+            die(f'bad --order-uri {uri}')
+        self.bucket, self.prefix, self.profile = m.group(1), m.group(2).rstrip('/') + '/', profile
+        self.order = self.prefix.rstrip('/').split('/')[-1]
+        out = aws(['s3', 'ls', '--recursive', f's3://{self.bucket}/{self.prefix}'], profile)
+        self.keys = {}
+        for line in out.splitlines():
+            p = line.split(None, 3)
+            if len(p) == 4:
+                self.keys[p[3]] = int(p[2])
+        self._runs = None
+
+    def runs(self):
+        """GroupID -> {run, key, fields} from processed/starsolo/<Run>/star/resolved_run.txt."""
+        if self._runs is None:
+            found = {}
+            for k in self.keys:
+                rel = k[len(self.prefix):].split('/')
+                if len(rel) == 6 and rel[1:3] == ['processed', 'starsolo'] and rel[4:] == ['star', 'resolved_run.txt']:
+                    found.setdefault(rel[0], []).append((rel[3], k))
+            multi = {g: v for g, v in found.items() if len(v) > 1}
+            if multi:
+                die(f'more than one STARsolo run for {sorted(multi)}')
+            self._runs = {}
+            for g, [(run, k)] in sorted(found.items()):
+                txt = self.get_text(k)
+                f = dict(l.strip().split('=', 1) for l in txt.splitlines() if '=' in l)
+                self._runs[g] = {'run': run, 'key': k, **f}
+        return self._runs
+
+    def get_text(self, key, nbytes=None):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, 'x')
+            args = ['s3api', 'get-object', '--bucket', self.bucket, '--key', key]
+            if nbytes:
+                args += ['--range', f'bytes=0-{nbytes - 1}']
+            aws(args + [out], self.profile)
+            return open(out, errors='replace').read()
+
+    def head(self, key):
+        out = aws(['s3api', 'head-object', '--bucket', self.bucket, '--key', key,
+                   '--checksum-mode', 'ENABLED', '--query',
+                   '[ContentLength,ChecksumCRC64NVME,ChecksumType]', '--output', 'text'], self.profile)
+        size, crc, typ = out.split()
+        if typ != 'FULL_OBJECT':
+            die(f'{key}: checksum type {typ}, expected FULL_OBJECT')
+        if crc == 'None':
+            die(f'{key}: no stored CRC64NVME')
+        return int(size), crc
+
+
+def key_of(order, s3_uri):
+    pre = f's3://{order.bucket}/'
+    if not s3_uri.startswith(pre):
+        die(f'{s3_uri} is not in bucket {order.bucket}')
+    return s3_uri[len(pre):]
+
+
+def group_of(order, s3_uri):
+    return key_of(order, s3_uri)[len(order.prefix):].split('/')[0]
+
+
+def sheet_cell(v):
+    """Sheets reads a leading + or = as a formula; the apostrophe keeps it text."""
+    return "'" + v if v[:1] in '+=' else v
+
+
+def read_tsv(path, what):
+    if not path:
+        die(f'--{what} is required for this subcommand')
+    return list(csv.DictReader(open(path), delimiter='\t'))
+
+
+def run_barcode(filename):
+    m = re.match(r'^(\d+)-.+?_GEX-(Z\d+)-', filename)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+# ---------------------------------------------------------------- builders
+
+def build_library(a, order):
+    runs = order.runs()
+    if not runs:
+        die('no STARsolo resolved_run.txt found under the order')
+    rows = []
+    for g, r in runs.items():
+        run, bc = run_barcode(r.get('r1_files', ''))
+        com = f'Novogene order {order.order}' + (f'; Ultima run {run}, barcode {bc}' if run else '')
+        rows.append({
+            'aliases': [a.library_alias.format(lab=a.lab, sample=g)],
+            'lab': f'/labs/{a.lab}/',
+            'samples': [a.tissue_alias.format(lab=a.lab, sample=g)],
+            'library_cardinality': 'single',
+            'feature_types': ['Gene Expression'],
+            'CRO_group_identifier': g,
+            'library_construction_technology': f'/controlled_terms/{a.technology}/',
+            'submitter_comment': com,
+            'description': f"{a.technology_label} gene expression library from sample {g}",
+        })
+    return rows
+
+
+def build_fastq(a, order):
+    fq = read_tsv(a.fastq_tsv, 'fastq-tsv')
+    rows = []
+    for x in fq:
+        if x.get('metadata_error'):
+            die(f"{x['filename']}: metadata_error {x['metadata_error']}")
+        if not x.get('read_count'):
+            die(f"{x['filename']}: no read_count")
+        size, crc = order.head(key_of(order, x['s3_uri']))
+        if str(size) != x['size_bytes']:
+            die(f"{x['filename']}: size {x['size_bytes']} in TSV, {size} on S3")
+        rows.append({
+            'aliases': [f"{a.lab}:{x['filename']}"],
+            'lab': f'/labs/{a.lab}/',
+            'file_format': 'fastq',
+            'file_size': size,
+            's3_uri': x['s3_uri'],
+            'crc64nvme_base64': sheet_cell(crc),
+            'no_file_available': 'FALSE',
+            'status': 'current',
+            'read_count': x['read_count'],
+        })
+    check_pairs(fq)
+    return rows
+
+
+def check_pairs(fq):
+    sets = OrderedDict()
+    for x in fq:
+        sets.setdefault(x['set_alias'], {})[x['read']] = x
+    for s, d in sets.items():
+        if set(d) != {'R1', 'R2'}:
+            die(f'{s}: reads {sorted(d)}, expected R1 and R2')
+        if d['R1']['read_count'] != d['R2']['read_count']:
+            die(f"{s}: R1 has {d['R1']['read_count']} reads, R2 {d['R2']['read_count']}")
+    return sets
+
+
+def build_sets(a, order):
+    fq = read_tsv(a.fastq_tsv, 'fastq-tsv')
+    runs = order.runs()
+    rows = []
+    for alias, d in check_pairs(fq).items():
+        g = group_of(order, d['R1']['s3_uri'])
+        if g != group_of(order, d['R2']['s3_uri']):
+            die(f'{alias}: R1 and R2 are in different GroupIDs')
+        r = runs.get(g)
+        if r and {d['R1']['filename'], d['R2']['filename']} != {r.get('r1_files'), r.get('r2_files')}:
+            die(f'{alias}: STARsolo read {r.get("r1_files")}, {r.get("r2_files")}, not these files')
+        trimmed = '/trimmed/' in d['R1']['s3_uri']
+        run, _ = run_barcode(d['R1']['filename'])
+        if a.set_comment is not None:
+            com = a.set_comment.format(run=run or '')
+        elif trimmed:
+            com = ('Trimmed FASTQs produced by the Biohub STARsolo pipeline from the Ultima uCRAM '
+                   f'delivery (run {run}); uCRAMs not registered.')
+        else:
+            com = ''
+        rows.append({
+            'aliases': [alias if ':' in alias else f'{a.lab}:{alias}'],
+            'lab': f'/labs/{a.lab}/',
+            'library': a.library_alias.format(lab=a.lab, sample=g),
+            'run_cardinality': 'paired-end',
+            'status': 'current',
+            'submitter_comment': com,
+            'CRO_order': order.order,
+            'is_pilot_order': 'TRUE' if a.pilot == 'true' else 'FALSE',
+            'read1': f"{a.lab}:{d['R1']['filename']}",
+            'read2': f"{a.lab}:{d['R2']['filename']}",
+            'sequencing_platform': a.platform,
+        })
+    return rows
+
+
+def build_matrix(a, order):
+    if not a.genome_assembly or not a.reference:
+        die('matrix needs --genome-assembly and --reference')
+    h5 = read_tsv(a.h5_tsv, 'h5-tsv')
+    runs = order.runs()
+    rows = []
+    for x in h5:
+        for col in ('md5_error', 'h5_error'):
+            if x.get(col):
+                die(f"{x['sample']}: {col} {x[col]}")
+        if x.get('pipeline', 'starsolo') != 'starsolo':
+            die(f"{x['sample']}: pipeline {x['pipeline']}, STARsolo only")
+        g = group_of(order, x['s3_uri'])
+        r = runs.get(g) or die(f'{g}: no resolved_run.txt')
+        exp = [f"{a.lab}:{r['r1_files']}", f"{a.lab}:{r['r2_files']}"]
+        if json.loads(x['derived_from']) != exp:
+            die(f'{g}: derived_from {x["derived_from"]} != resolved_run {exp}')
+        key = key_of(order, x['s3_uri'])
+        size, crc = order.head(key)
+        if str(size) != x['size_bytes']:
+            die(f'{g}: size {x["size_bytes"]} in TSV, {size} on S3')
+        log = key.rsplit('/h5/', 1)[0] + '/star/Log.out'
+        version = ''
+        if log in order.keys:
+            m = re.match(r'STAR version=(\S+)', order.get_text(log, 4096).splitlines()[0])
+            version = m.group(1) if m else ''
+        if not version:
+            print(f'WARN {g}: no STAR version in {log}; software_version left blank', file=sys.stderr)
+        if int(x['observation_count']) >= 150000:
+            print(f"WARN {g}: {x['observation_count']} cells (150k+)", file=sys.stderr)
+        rows.append({
+            'aliases': [a.matrix_alias.format(lab=a.lab, sample=g)],
+            'lab': f'/labs/{a.lab}/',
+            'file_format': 'h5',
+            'software': 'STARsolo',
+            'genome_assembly': a.genome_assembly,
+            'is_multiplexed': 'FALSE',
+            'samples': [a.tissue_alias.format(lab=a.lab, sample=g)],
+            'file_size': size,
+            's3_uri': x['s3_uri'],
+            'crc64nvme_base64': sheet_cell(crc),
+            'derived_from': exp,
+            'observation_count': x['observation_count'],
+            'feature_counts': json.loads(x['feature_counts']),
+            'md5sum': x['md5sum'],
+            'description': (f"STARsolo filtered gene expression matrix from the Biohub pipeline "
+                            f"(run {r['run']}, assay {r.get('assay', '')}). Reference: {a.reference}"),
+            'software_version': version,
+        })
+    return rows
+
+
+def build_mfs(a, order):
+    h5 = read_tsv(a.h5_tsv, 'h5-tsv')
+    al = [a.matrix_alias.format(lab=a.lab, sample=group_of(order, x['s3_uri'])) for x in h5]
+    desc = a.mfs_description or (f'STARsolo filtered gene expression matrices for Novogene order '
+                                 f'{order.order} ({len(al)} samples).')
+    return [{'aliases': [a.mfs_alias.format(lab=a.lab, order=order.order)], 'lab': f'/labs/{a.lab}/',
+             'description': desc, 'raw_matrix_files': al}]
+
+
+# ---------------------------------------------------------------- output
+
+def col_letter(i):
+    s = ''
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def fmt(v):
+    if isinstance(v, (list, dict)):
+        return json.dumps(v)
+    return str(v)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('kind', choices=['library', 'fastq', 'sets', 'matrix', 'mfs'])
+    ap.add_argument('--order-uri', required=True)
+    ap.add_argument('--lab', required=True)
+    ap.add_argument('--header', required=True, help="file holding the tab's header row")
+    ap.add_argument('-o', '--output', required=True)
+    ap.add_argument('--fastq-tsv')
+    ap.add_argument('--h5-tsv')
+    ap.add_argument('--profile', default='biohub')
+    ap.add_argument('--tissue-alias', default='{lab}:{sample}')
+    ap.add_argument('--library-alias', default='{lab}:{sample}_GEX')
+    ap.add_argument('--matrix-alias', default='{lab}:{sample}_GEX_starsolo_filtered_feature_bc_matrix.h5')
+    ap.add_argument('--mfs-alias', default='{lab}:{order}_mfs')
+    ap.add_argument('--mfs-description')
+    ap.add_argument('--technology', default='EFO:0022604')
+    ap.add_argument('--technology-label', default="10x 3' v4")
+    ap.add_argument('--platform', default='Ultima Genomics UG 100')
+    ap.add_argument('--pilot', choices=['true', 'false'], default='false')
+    ap.add_argument('--set-comment', help='template, {run} available; default depends on trimmed/raw')
+    ap.add_argument('--genome-assembly')
+    ap.add_argument('--reference', help='text after "Reference: " in the matrix description')
+    a = ap.parse_args()
+
+    header = open(a.header).read().rstrip('\n').split('\t')
+    header = [h.strip() for h in header]
+    if 'aliases' not in header:
+        die('header has no aliases column')
+    start = header.index('aliases')
+    cols = [h for h in header[start:] if h and not h.startswith('#') and h != 'uuid']
+
+    order = Order(a.order_uri, a.profile)
+    rows = globals()['build_' + a.kind](a, order)
+    made = {k for r in rows for k in r}
+    unknown = made - set(cols)
+    if unknown:
+        die(f'the tab has no column for {sorted(unknown)}; check the header')
+    with open(a.output, 'w') as f:
+        for r in rows:
+            f.write('\t'.join(fmt(r.get(c, '')) for c in cols) + '\n')
+    apos = [r['aliases'][0] for r in rows if str(r.get('crc64nvme_base64', ''))[:1] == "'"]
+    print(f'{a.kind}: {len(rows)} rows -> {a.output}; paste at {col_letter(start)}2')
+    print(f'filled: {", ".join(c for c in cols if c in made)}')
+    if apos:
+        print(f'apostrophe added to checksum of {len(apos)}: {", ".join(apos)}')
+
+
+if __name__ == '__main__':
+    main()
