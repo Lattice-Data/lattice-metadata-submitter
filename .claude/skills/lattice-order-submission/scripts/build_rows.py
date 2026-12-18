@@ -21,6 +21,9 @@ Inputs per subcommand:
 
 Any failed check stops the run (exit 1) without writing; cell counts of 150k+
 are only warned about.
+
+The vendor named in comments and descriptions comes from the bucket name
+(novogene / psomagen) unless --vendor is given; any other bucket needs --vendor.
 """
 import argparse, csv, json, re, subprocess, sys, tempfile, os
 from collections import OrderedDict
@@ -87,10 +90,10 @@ class Order:
                    '--checksum-mode', 'ENABLED', '--query',
                    '[ContentLength,ChecksumCRC64NVME,ChecksumType]', '--output', 'text'], self.profile)
         size, crc, typ = out.split()
-        if typ != 'FULL_OBJECT':
-            die(f'{key}: checksum type {typ}, expected FULL_OBJECT')
         if crc == 'None':
             die(f'{key}: no stored CRC64NVME')
+        if typ != 'FULL_OBJECT':
+            die(f'{key}: checksum type {typ}, expected FULL_OBJECT')
         return int(size), crc
 
 
@@ -102,7 +105,10 @@ def key_of(order, s3_uri):
 
 
 def group_of(order, s3_uri):
-    return key_of(order, s3_uri)[len(order.prefix):].split('/')[0]
+    key = key_of(order, s3_uri)
+    if not key.startswith(order.prefix):
+        die(f'{s3_uri} is not under the order prefix s3://{order.bucket}/{order.prefix}')
+    return key[len(order.prefix):].split('/')[0]
 
 
 def sheet_cell(v):
@@ -113,7 +119,17 @@ def sheet_cell(v):
 def read_tsv(path, what):
     if not path:
         die(f'--{what} is required for this subcommand')
-    return list(csv.DictReader(open(path), delimiter='\t'))
+    with open(path, newline='') as f:
+        return list(csv.DictReader(f, delimiter='\t'))
+
+
+def vendor_of(a, order):
+    if a.vendor:
+        return a.vendor
+    for k, v in (('novogene', 'Novogene'), ('psomagen', 'Psomagen')):
+        if k in order.bucket.lower():
+            return v
+    die(f'cannot tell the vendor from bucket {order.bucket}; pass --vendor')
 
 
 def run_barcode(filename):
@@ -130,7 +146,7 @@ def build_library(a, order):
     rows = []
     for g, r in runs.items():
         run, bc = run_barcode(r.get('r1_files', ''))
-        com = f'Novogene order {order.order}' + (f'; Ultima run {run}, barcode {bc}' if run else '')
+        com = f'{vendor_of(a, order)} order {order.order}' + (f'; Ultima run {run}, barcode {bc}' if run else '')
         rows.append({
             'aliases': [a.library_alias.format(lab=a.lab, sample=g)],
             'lab': f'/labs/{a.lab}/',
@@ -174,7 +190,11 @@ def build_fastq(a, order):
 def check_pairs(fq):
     sets = OrderedDict()
     for x in fq:
-        sets.setdefault(x['set_alias'], {})[x['read']] = x
+        d = sets.setdefault(x['set_alias'], {})
+        if x['read'] in d:
+            die(f"{x['set_alias']}: two {x['read']} files ({d[x['read']]['filename']}, {x['filename']}); "
+                'one set takes one R1 and one R2')
+        d[x['read']] = x
     for s, d in sets.items():
         if set(d) != {'R1', 'R2'}:
             die(f'{s}: reads {sorted(d)}, expected R1 and R2')
@@ -192,7 +212,12 @@ def build_sets(a, order):
         if g != group_of(order, d['R2']['s3_uri']):
             die(f'{alias}: R1 and R2 are in different GroupIDs')
         r = runs.get(g)
-        if r and {d['R1']['filename'], d['R2']['filename']} != {r.get('r1_files'), r.get('r2_files')}:
+        if not r:
+            if not a.allow_missing_run:
+                die(f'{alias}: GroupID {g} has no STARsolo resolved_run.txt, so the files STARsolo read '
+                    'cannot be checked; pass --allow-missing-run to build the set anyway')
+            print(f'WARN {alias}: GroupID {g} has no STARsolo run; files not cross-checked', file=sys.stderr)
+        elif {d['R1']['filename'], d['R2']['filename']} != {r.get('r1_files'), r.get('r2_files')}:
             die(f'{alias}: STARsolo read {r.get("r1_files")}, {r.get("r2_files")}, not these files')
         trimmed = '/trimmed/' in d['R1']['s3_uri']
         run, _ = run_barcode(d['R1']['filename'])
@@ -243,10 +268,13 @@ def build_matrix(a, order):
         log = key.rsplit('/h5/', 1)[0] + '/star/Log.out'
         version = ''
         if log in order.keys:
-            m = re.match(r'STAR version=(\S+)', order.get_text(log, 4096).splitlines()[0])
+            first = (order.get_text(log, 4096).splitlines() or [''])[0]
+            m = re.match(r'STAR version=(\S+)', first)
             version = m.group(1) if m else ''
         if not version:
             print(f'WARN {g}: no STAR version in {log}; software_version left blank', file=sys.stderr)
+        if not re.fullmatch(r'\d+', x.get('observation_count') or ''):
+            die(f"{g}: observation_count {x.get('observation_count')!r} is not a number")
         if int(x['observation_count']) >= 150000:
             print(f"WARN {g}: {x['observation_count']} cells (150k+)", file=sys.stderr)
         rows.append({
@@ -274,7 +302,7 @@ def build_matrix(a, order):
 def build_mfs(a, order):
     h5 = read_tsv(a.h5_tsv, 'h5-tsv')
     al = [a.matrix_alias.format(lab=a.lab, sample=group_of(order, x['s3_uri'])) for x in h5]
-    desc = a.mfs_description or (f'STARsolo filtered gene expression matrices for Novogene order '
+    desc = a.mfs_description or (f'STARsolo filtered gene expression matrices for {vendor_of(a, order)} order '
                                  f'{order.order} ({len(al)} samples).')
     return [{'aliases': [a.mfs_alias.format(lab=a.lab, order=order.order)], 'lab': f'/labs/{a.lab}/',
              'description': desc, 'raw_matrix_files': al}]
@@ -317,16 +345,23 @@ def main():
     ap.add_argument('--platform', default='Ultima Genomics UG 100')
     ap.add_argument('--pilot', choices=['true', 'false'], default='false')
     ap.add_argument('--set-comment', help='template, {run} available; default depends on trimmed/raw')
+    ap.add_argument('--allow-missing-run', action='store_true',
+                    help='sets: build a set whose GroupID has no STARsolo run (files not cross-checked)')
+    ap.add_argument('--vendor', help='vendor name for comments/descriptions; default from the bucket name')
     ap.add_argument('--genome-assembly')
     ap.add_argument('--reference', help='text after "Reference: " in the matrix description')
     a = ap.parse_args()
 
-    header = open(a.header).read().rstrip('\n').split('\t')
-    header = [h.strip() for h in header]
+    with open(a.header) as f:
+        header = [h.strip() for h in f.read().rstrip('\r\n').split('\t')]
     if 'aliases' not in header:
         die('header has no aliases column')
     start = header.index('aliases')
-    cols = [h for h in header[start:] if h and not h.startswith('#') and h != 'uuid']
+    # Every column from aliases on stays, so the pasted block lines up with the tab;
+    # columns the script doesn't fill (blank, #note, ...) are written empty.
+    cols = [h for h in header[start:]]
+    while cols and not cols[-1]:
+        cols.pop()
 
     order = Order(a.order_uri, a.profile)
     rows = globals()['build_' + a.kind](a, order)
@@ -340,6 +375,7 @@ def main():
     apos = [r['aliases'][0] for r in rows if str(r.get('crc64nvme_base64', ''))[:1] == "'"]
     print(f'{a.kind}: {len(rows)} rows -> {a.output}; paste at {col_letter(start)}2')
     print(f'filled: {", ".join(c for c in cols if c in made)}')
+    print(f'columns (for verify_posted.py --columns): {",".join(cols)}')
     if apos:
         print(f'apostrophe added to checksum of {len(apos)}: {", ".join(apos)}')
 

@@ -8,8 +8,10 @@ description: Submit a BCP sequencing order (Novogene NVUS..., Psomagen AN...) to
 Take one sequencing order from "files on S3 plus a lab metadata sheet" to "fully
 registered on https://api.data.lattice-data.org with no ERROR audits".
 
-This runbook was written after three orders (Gillis NVUS2024101701-36, Marlow
-NVUS2024101701-15 and -55). It is young: when an order doesn't fit what is written here,
+This runbook was written after four orders (Gillis NVUS2024101701-36 and -52,
+Marlow NVUS2024101701-15 and -55), all Novogene / Ultima deliveries. A Psomagen
+order has not been done yet: expect differences in bucket, folder layout and file
+names, and check each step against what is on S3. It is young: when an order doesn't fit what is written here,
 say so and ask rather than force it, and propose a fix to this file at the end.
 
 ## Who does what
@@ -21,7 +23,7 @@ say so and ask rather than force it, and propose a fix to this file at the end.
   basic auth; never print them).
 - **One tab at a time.** Give the rows for one object type, wait for "posted",
   verify, then move on. Later tabs link to earlier objects, so an unverified step
-  poisons everything after it. The user has asked not to be rushed.
+  poisons everything after it. Don't hurry the user along.
 - Large reads (md5 of many matrices, order-wide listings of hundreds of
   libraries) cost real time: say what you'd run and roughly how big it is, and wait
   for a yes. No subagents without asking.
@@ -121,7 +123,7 @@ December 2026:
 - `sample_name` carries only the last organism number: `LeS188W1` = Le, S18, pool
   ending at #8, whole organism (W), replicate 1.
 - If the donor_id and the free-text description disagree on numbers, **the donor_id
-  is right**: the lab renumbered some early pools and missed the descriptions.
+  is right** (some early pools were renumbered after the descriptions were written).
   Use the corrected description and say in `submitter_comment` that it was
   corrected by the lab.
 
@@ -160,7 +162,7 @@ it a Gmail **draft** only; the user sends it.
 - Keep the email to the question. List the exact samples by `sample_name`, with
   species and stage so the lab can find them, and ask for the exact value.
 - Leave out our modelling choices, other orders, progress news and what we will do
-  with the answer. The user cut all of that from the first draft.
+  with the answer.
 - The Gmail tools can create drafts but not edit or delete them. A revision is a new
   draft, so tell the user to discard the old one.
 - Once it is sent, the affected objects stay untouched until the lab answers. Record
@@ -175,8 +177,8 @@ it a Gmail **draft** only; the user sends it.
    only do the file objects.
    - Both sheets are usually in the user's Drive, titled with the order id; search
      for it before asking, and tell the user which files you are using: link,
-     title and tab for each, plus any same-titled files you set aside and why. The Drive reader shows only the first ~40 rows of a
-     tab, so export the lab sheet as CSV and count rows against the S3 GroupIDs.
+     title and tab for each, plus any same-titled files you set aside and why.
+     The Drive reader shows only the first ~40 rows of a tab, so export the lab sheet as CSV and count rows against the S3 GroupIDs.
      Read every tab: an "ORIGINAL" tab may hold the lab's own wording.
    - The user's submitter sheet is often a copy of a previous order's sheet. If
      its tabs still hold old rows, ask the user to clear row 2 down on every tab
@@ -263,7 +265,8 @@ its fields. That is more reliable than remembering.
 5. The user runs Validate, then POST, and tells you.
 
 For a later correction use **PATCH selected columns**: the user selects only the
-columns to send. Give them `uuid` plus those columns. PATCH replaces a list
+columns to send. Give them `uuid` plus those columns. `verify_posted.py` checks a
+PATCH too: pass `--columns uuid,<col>,...` and it looks objects up by uuid. PATCH replaces a list
 wholesale, so a list column must carry the complete list, not the addition.
 
 ## The file steps (4 to 7)
@@ -277,21 +280,29 @@ branch, so don't switch it: `git fetch origin main`, then
 
 **Rows come from `scripts/build_rows.py`**, not hand-written code. Run
 `file_extract` first, save the tab's header row (as the user pasted it) to a file,
-then:
+then (paths are relative to the repo root):
 
 ```
-python3 -I scripts/build_rows.py library|fastq|sets|matrix|mfs \
+python3 -I .claude/skills/lattice-order-submission/scripts/build_rows.py library|fastq|sets|matrix|mfs \
   --order-uri s3://czi-novogene/<lab-folder>/<order>/ --lab <lab> \
   --header header.txt -o out.tsv [--fastq-tsv X] [--h5-tsv X] [options]
 ```
 
-- It fills columns by header name, drops `#skip` / `#response` / `uuid`, and prints
-  the paste cell (D2 or E2). It stops if the header lacks a column it fills.
+- It fills columns by header name from `aliases` on (anything before `aliases`,
+  such as `#skip` / `#response` / `uuid`, is left out; every column after it is
+  kept, empty if the script doesn't fill it, so the block lines up with the tab).
+  It prints the paste cell (D2 or E2) and a `columns (for verify_posted.py
+  --columns)` line to pass to the check after the POST. It stops if the header
+  lacks a column it fills.
 - It reads `resolved_run.txt`, the stored checksums (head-object) and
   `star/Log.out` itself. The checks covered by the sections below all run in the
   script: R1 = R2 read counts, sizes, FULL_OBJECT, one STARsolo run per GroupID,
-  `derived_from` vs `resolved_run.txt`, the apostrophe on `+`/`=` checksums, and a
-  150k+ cell warning. Any failure stops it without writing.
+  `derived_from` vs `resolved_run.txt`, every file under the order prefix, one R1
+  and one R2 per set, the apostrophe on `+`/`=` checksums, and a 150k+ cell
+  warning. Any failure stops it without writing. A set whose GroupID has no
+  STARsolo run stops it too; `--allow-missing-run` builds it anyway (ask first).
+- The vendor named in the library comment and the mfs description comes from the
+  bucket name (`czi-novogene` gives Novogene); pass `--vendor` for any other bucket.
 - Aliases default to the Gillis -36 pattern. For another lab pass templates:
   `--tissue-alias`, `--library-alias`, `--matrix-alias`, `--mfs-alias`
   (placeholders `{lab}`, `{sample}` = GroupID, `{order}`). Marlow libraries and
@@ -338,7 +349,8 @@ python3 -m file_extract h5 <s3 order uri> --lab <lab> --pipeline starsolo -q -o 
   `r1_files` / `r2_files`, `observation_count`, `feature_counts`, `file_size`,
   `md5sum`, `crc64nvme_base64`, `genome_assembly` from step 5 above.
 - `description`: "STARsolo filtered gene expression matrix from the Biohub pipeline
-  (run <Run>, assay <assay>, genome <genome_dir>). Reference: <species>, <assembly>."
+  (run <Run>, assay <assay>). Reference: <--reference text>". Pass the species and
+  assembly in `--reference`, e.g. `--reference "Leucoraja erinacea, GCF_028641065.1."`.
 - `software_version`: line 1 of `<Run>/star/Log.out` beside the matrix reads
   `STAR version=2.7.11a`. Fetch the first 4 KB of each (`--range bytes=0-4095`) and
   use the bare version. If the log is missing, leave the cell blank and report it;
@@ -353,8 +365,8 @@ CRC column comes back as an error. Get the stored value instead with
 matches the row).
 
 **Matrix file set.** One row: alias `<lab>:<order>_mfs`, lab, a description
-("STARsolo filtered gene expression matrices for <vendor> order <order> (<n>
-libraries, <species>)."), and `raw_matrix_files` = every matrix alias from step 6.
+(default "STARsolo filtered gene expression matrices for <vendor> order <order>
+(<n> samples)."; use `--mfs-description` to add the species), and `raw_matrix_files` = every matrix alias from step 6.
 Plan it together with the matrices: until it is posted every matrix carries an
 ERROR audit "missing file set". With several hundred matrices in one set, the POST
 may return a gateway 502 even though it committed; check by alias before retrying.
@@ -366,8 +378,9 @@ may return a gateway 502 even though it committed; check by alias before retryin
 2. Count: the number on production equals the rows handed over.
 3. Compare every submitted field against the row you built, and report the number
    of mismatches (it should be 0), not just "looks good". Use
-   `scripts/verify_posted.py`: give it the paste file and the tab's column names
-   (from `aliases` on), and it resolves the links, compares the fields, counts the
+   `.claude/skills/lattice-order-submission/scripts/verify_posted.py`: give it the
+   paste file and the `columns` line `build_rows.py` printed (for rows you built by
+   hand, the tab's column names from `aliases` on), and it resolves the links, compares the fields, counts the
    audits and saves an alias-to-uuid map. Run it with `python3 -I`. Give it the
    paste file exactly as handed over: it strips the apostrophe from `'+...` cells
    itself. It ends with `audits: none on N objects`, `AUDIT` lines, or

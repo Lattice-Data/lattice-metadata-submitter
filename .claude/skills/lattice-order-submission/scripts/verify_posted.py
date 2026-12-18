@@ -5,21 +5,33 @@ Read-only. Basic auth from LATTICE_ACCESS_KEY_ID / LATTICE_SECRET_ACCESS_KEY.
   python3 -I verify_posted.py PASTE_rows.tsv --columns aliases,lab,file_format,... \
       [--uuid-map out.json] [--skip-audits]
 
-The paste file has no header; --columns names its columns in order, starting at
-`aliases` (the tab's header minus #response, #response_time, uuid and any #skip).
-Empty cells are not compared. Links (lab:alias values and /type/id/ paths) are
+The paste file has no header; --columns names its columns in order. Use the
+`columns (for verify_posted.py --columns)` line build_rows.py prints. For a new
+object the list starts at `aliases`; for a "PATCH selected columns" correction it
+starts with `uuid`, and objects are looked up by uuid. Columns that are blank or
+start with # are ignored. Empty cells are not compared. Links (lab:alias values and /type/id/ paths) are
 resolved to uuids on both sides, so list order and link style don't matter.
 """
 import argparse, base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
 BASE = 'https://api.data.lattice-data.org'
-AUTH = base64.b64encode(
-    f"{os.environ['LATTICE_ACCESS_KEY_ID']}:{os.environ['LATTICE_SECRET_ACCESS_KEY']}".encode()).decode()
+AUTH = None
 _cache = {}
 
 
+def auth():
+    global AUTH
+    if AUTH is None:
+        try:
+            key, secret = os.environ['LATTICE_ACCESS_KEY_ID'], os.environ['LATTICE_SECRET_ACCESS_KEY']
+        except KeyError as e:
+            sys.exit(f'STOP: environment variable {e.args[0]} is not set')
+        AUTH = base64.b64encode(f'{key}:{secret}'.encode()).decode()
+    return AUTH
+
+
 def get(path):
-    req = urllib.request.Request(BASE + path, headers={'Authorization': 'Basic ' + AUTH,
+    req = urllib.request.Request(BASE + path, headers={'Authorization': 'Basic ' + auth(),
                                                        'Accept': 'application/json'})
     try:
         with urllib.request.urlopen(req) as r:
@@ -73,22 +85,42 @@ def main():
     ap.add_argument('--uuid-map')
     ap.add_argument('--skip-audits', action='store_true')
     a = ap.parse_args()
-    cols = a.columns.split(',')
+    cols = [c.strip() for c in a.columns.split(',')]
+    if 'aliases' in cols:
+        keycol = 'aliases'
+    elif 'uuid' in cols:
+        keycol = 'uuid'
+    else:
+        sys.exit('STOP: --columns needs aliases (new objects) or uuid (PATCH)')
     found, mism, audits, missing, audit_fail = {}, [], {}, [], []
-    for n, line in enumerate(open(a.paste), 1):
-        row = dict(zip(cols, line.rstrip('\n').split('\t')))
-        alias = json.loads(row['aliases'])[0]
+    with open(a.paste) as f:
+        lines = [l.rstrip('\r\n') for l in f]
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        cells = line.split('\t')
+        if len(cells) > len(cols):
+            sys.exit(f'STOP: line {n} has {len(cells)} cells but --columns names {len(cols)}')
+        row = {c: v for c, v in zip(cols, cells) if c and not c.startswith('#')}
+        key = row.get(keycol, '').lstrip("'")
+        if not key:
+            sys.exit(f'STOP: line {n} has no {keycol}')
+        alias = json.loads(key)[0] if keycol == 'aliases' else key
         o = by_id(alias)
         if '_err' in o:
             missing.append((alias, o['_err']))
             continue
         found[alias] = o['uuid']
         for k, cell in row.items():
-            if k == 'aliases' or cell == '':
+            if k in ('aliases', 'uuid') or cell == '':
                 continue
             exp = parse_cell(cell)
             got = o.get(k)
-            if isinstance(got, (int, float)) and isinstance(exp, str):
+            # parse_cell turns all-digit cells into ints; a string field holding digits
+            # (or a number stored as a string) must still compare equal.
+            if isinstance(exp, int) and not isinstance(exp, bool) and isinstance(got, str):
+                exp = cell.lstrip("'")  # the cell as written, so leading zeros survive
+            elif isinstance(got, (int, float)) and not isinstance(got, bool) and isinstance(exp, str):
                 got = str(got)
             if norm(exp) != norm(got):
                 mism.append((alias, k, exp, got))
