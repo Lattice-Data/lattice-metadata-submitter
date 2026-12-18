@@ -59,18 +59,27 @@ class Order:
         self._runs = None
 
     def runs(self):
-        """GroupID -> {run, key, fields} from processed/starsolo/<Run>/star/resolved_run.txt."""
+        """GroupID -> {run, key, fields} from processed/starsolo/<Run>/star/resolved_run.txt.
+
+        Every folder under <GroupID>/processed/starsolo/ counts as a run, with or
+        without a resolved_run.txt, so a second run can't hide behind a missing file.
+        """
         if self._runs is None:
-            found = {}
+            folders, found = {}, {}
             for k in self.keys:
                 rel = k[len(self.prefix):].split('/')
-                if len(rel) == 6 and rel[1:3] == ['processed', 'starsolo'] and rel[4:] == ['star', 'resolved_run.txt']:
-                    found.setdefault(rel[0], []).append((rel[3], k))
-            multi = {g: v for g, v in found.items() if len(v) > 1}
+                if len(rel) >= 5 and rel[1:3] == ['processed', 'starsolo']:
+                    folders.setdefault(rel[0], set()).add(rel[3])
+                    if rel[4:] == ['star', 'resolved_run.txt']:
+                        found[rel[0]] = (rel[3], k)
+            multi = {g: sorted(v) for g, v in folders.items() if len(v) > 1}
             if multi:
-                die(f'more than one STARsolo run for {sorted(multi)}')
+                die(f'more than one STARsolo run folder: {multi}')
+            norun = sorted(g for g in folders if g not in found)
+            if norun:
+                die(f'STARsolo run folder without star/resolved_run.txt for {norun}')
             self._runs = {}
-            for g, [(run, k)] in sorted(found.items()):
+            for g, (run, k) in sorted(found.items()):
                 txt = self.get_text(k)
                 f = dict(l.strip().split('=', 1) for l in txt.splitlines() if '=' in l)
                 self._runs[g] = {'run': run, 'key': k, **f}
@@ -139,10 +148,38 @@ def run_barcode(filename):
 
 # ---------------------------------------------------------------- builders
 
+def groups(order):
+    """GroupIDs on S3: first folders below the order, minus the order-wide STARSolo/ reports."""
+    return sorted({k[len(order.prefix):].split('/')[0] for k in order.keys
+                   if k.startswith(order.prefix) and '/' in k[len(order.prefix):]} - {'STARSolo'})
+
+
+def check_starsolo_input(a, order, g, read, x, what):
+    """The FASTQ must be the one STARsolo read for GroupID g, from the folder it read."""
+    r = order.runs().get(g)
+    if not r:
+        if not a.allow_missing_run:
+            die(f'{what}: GroupID {g} has no STARsolo run, so the files STARsolo read cannot be '
+                'checked; pass --allow-missing-run to build it anyway')
+        print(f'WARN {what}: GroupID {g} has no STARsolo run; files not cross-checked', file=sys.stderr)
+        return
+    want = r.get('r1_files' if read == 'R1' else 'r2_files')
+    if x['filename'] != want:
+        die(f"{what}: {read} is {x['filename']}, but STARsolo read {want} as {read}")
+    lib = r.get('library_id')
+    folder = key_of(order, x['s3_uri'])[len(order.prefix):].split('/')[1:2]
+    if lib in ('raw', 'trimmed') and folder != [lib]:
+        die(f"{what}: {x['s3_uri']} is not in {g}/{lib}/, the folder STARsolo read")
+
+
 def build_library(a, order):
     runs = order.runs()
     if not runs:
         die('no STARsolo resolved_run.txt found under the order')
+    skipped = [g for g in groups(order) if g not in runs]
+    if skipped:
+        print(f'WARN no library row for {len(skipped)} GroupID(s) without a STARsolo run: '
+              f'{", ".join(skipped)}', file=sys.stderr)
     rows = []
     for g, r in runs.items():
         run, bc = run_barcode(r.get('r1_files', ''))
@@ -169,6 +206,10 @@ def build_fastq(a, order):
             die(f"{x['filename']}: metadata_error {x['metadata_error']}")
         if not x.get('read_count'):
             die(f"{x['filename']}: no read_count")
+        if x.get('read') not in ('R1', 'R2'):
+            die(f"{x['filename']}: read {x.get('read')!r}, expected R1 or R2")
+        g = group_of(order, x['s3_uri'])
+        check_starsolo_input(a, order, g, x['read'], x, x['filename'])
         size, crc = order.head(key_of(order, x['s3_uri']))
         if str(size) != x['size_bytes']:
             die(f"{x['filename']}: size {x['size_bytes']} in TSV, {size} on S3")
@@ -211,14 +252,8 @@ def build_sets(a, order):
         g = group_of(order, d['R1']['s3_uri'])
         if g != group_of(order, d['R2']['s3_uri']):
             die(f'{alias}: R1 and R2 are in different GroupIDs')
-        r = runs.get(g)
-        if not r:
-            if not a.allow_missing_run:
-                die(f'{alias}: GroupID {g} has no STARsolo resolved_run.txt, so the files STARsolo read '
-                    'cannot be checked; pass --allow-missing-run to build the set anyway')
-            print(f'WARN {alias}: GroupID {g} has no STARsolo run; files not cross-checked', file=sys.stderr)
-        elif {d['R1']['filename'], d['R2']['filename']} != {r.get('r1_files'), r.get('r2_files')}:
-            die(f'{alias}: STARsolo read {r.get("r1_files")}, {r.get("r2_files")}, not these files')
+        for read in ('R1', 'R2'):
+            check_starsolo_input(a, order, g, read, d[read], alias)
         trimmed = '/trimmed/' in d['R1']['s3_uri']
         run, _ = run_barcode(d['R1']['filename'])
         if a.set_comment is not None:
@@ -258,6 +293,10 @@ def build_matrix(a, order):
             die(f"{x['sample']}: pipeline {x['pipeline']}, STARsolo only")
         g = group_of(order, x['s3_uri'])
         r = runs.get(g) or die(f'{g}: no resolved_run.txt')
+        want = f"{order.prefix}{g}/processed/starsolo/{r['run']}/h5/filtered_feature_bc_matrix.h5"
+        if key_of(order, x['s3_uri']) != want:
+            die(f"{g}: matrix {x['s3_uri']} is not the STARsolo filtered matrix of run {r['run']} "
+                f'(expected s3://{order.bucket}/{want})')
         exp = [f"{a.lab}:{r['r1_files']}", f"{a.lab}:{r['r2_files']}"]
         if json.loads(x['derived_from']) != exp:
             die(f'{g}: derived_from {x["derived_from"]} != resolved_run {exp}')
@@ -366,6 +405,13 @@ def main():
     order = Order(a.order_uri, a.profile)
     rows = globals()['build_' + a.kind](a, order)
     made = {k for r in rows for k in r}
+    seen = {}
+    for r in rows:
+        al = r['aliases'][0]
+        seen[al] = seen.get(al, 0) + 1
+    dup = sorted(al for al, n in seen.items() if n > 1)
+    if dup:
+        die(f'duplicate aliases: {dup}')
     unknown = made - set(cols)
     if unknown:
         die(f'the tab has no column for {sorted(unknown)}; check the header')

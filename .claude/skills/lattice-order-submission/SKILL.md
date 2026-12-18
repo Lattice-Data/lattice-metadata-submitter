@@ -296,11 +296,20 @@ python3 -I .claude/skills/lattice-order-submission/scripts/build_rows.py library
   lacks a column it fills.
 - It reads `resolved_run.txt`, the stored checksums (head-object) and
   `star/Log.out` itself. The checks covered by the sections below all run in the
-  script: R1 = R2 read counts, sizes, FULL_OBJECT, one STARsolo run per GroupID,
-  `derived_from` vs `resolved_run.txt`, every file under the order prefix, one R1
-  and one R2 per set, the apostrophe on `+`/`=` checksums, and a 150k+ cell
-  warning. Any failure stops it without writing. A set whose GroupID has no
+  script:
+  - every file is under the order prefix; no alias appears twice
+  - one STARsolo run folder per GroupID, and that folder has `resolved_run.txt`
+  - `fastq` and `sets`: each FASTQ is the exact R1 / R2 STARsolo read, from the
+    folder it read (`library_id`: `raw/` or `trimmed/`); one R1 and one R2 per
+    set; R1 = R2 read counts
+  - `matrix`: the h5 is `<GroupID>/processed/starsolo/<that run>/h5/filtered_feature_bc_matrix.h5`,
+    and `derived_from` matches `resolved_run.txt`
+  - sizes match S3, FULL_OBJECT checksums, the apostrophe on `+`/`=` checksums,
+    and a 150k+ cell warning
+
+  Any failure stops it without writing. A FASTQ or set whose GroupID has no
   STARsolo run stops it too; `--allow-missing-run` builds it anyway (ask first).
+  `library` builds rows only for GroupIDs with a STARsolo run and warns about the rest.
 - The vendor named in the library comment and the mfs description comes from the
   bucket name (`czi-novogene` gives Novogene); pass `--vendor` for any other bucket.
 - Aliases default to the Gillis -36 pattern. For another lab pass templates:
@@ -375,16 +384,20 @@ may return a gateway 502 even though it committed; check by alias before retryin
 
 1. Wait if needed: the search index lags a few minutes behind a POST. Fetching by
    alias (`GET /<lab>:<alias>/?frame=object`, URL-encoded) works at once.
-2. Count: the number on production equals the rows handed over.
+2. Count: the number on production equals the rows handed over (`verify_posted.py`
+   prints both, and flags a key that appears on two rows).
 3. Compare every submitted field against the row you built, and report the number
    of mismatches (it should be 0), not just "looks good". Use
    `.claude/skills/lattice-order-submission/scripts/verify_posted.py`: give it the
    paste file and the `columns` line `build_rows.py` printed (for rows you built by
-   hand, the tab's column names from `aliases` on), and it resolves the links, compares the fields, counts the
-   audits and saves an alias-to-uuid map. Run it with `python3 -I`. Give it the
+   hand, the tab's column names from `aliases` on), and it resolves the links,
+   compares the fields, counts the audits and saves an alias-to-uuid map. Run it with `python3 -I`. Give it the
    paste file exactly as handed over: it strips the apostrophe from `'+...` cells
    itself. It ends with `audits: none on N objects`, `AUDIT` lines, or
-   `audits: check FAILED`; anything else means the audit check didn't run.
+   `audits: check FAILED`; anything else means the audit check didn't run. It
+   exits 1 on a missing row, a mismatch, a duplicate row or a failed audit check;
+   audits themselves don't change the exit code (some ERRORs are expected, see
+   below), so read them.
 4. Read the audits (`frame=audit` or the `audit` key on the default frame). ERROR
    audits must be explained or fixed before moving on. Known ones:
    - "missing file set": the FASTQs until their sets are posted, and the matrices

@@ -30,11 +30,24 @@ def auth():
     return AUTH
 
 
+class SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within BASE, so the Authorization header never leaves it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new, base = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(BASE)
+        if (new.scheme, new.netloc) != (base.scheme, base.netloc):
+            sys.exit(f'STOP: {req.full_url} redirects to another host ({newurl}); not following')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(SameHostRedirect)
+
+
 def get(path):
     req = urllib.request.Request(BASE + path, headers={'Authorization': 'Basic ' + auth(),
                                                        'Accept': 'application/json'})
     try:
-        with urllib.request.urlopen(req) as r:
+        with _opener.open(req) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         return {'_err': e.code}
@@ -72,7 +85,10 @@ def parse_cell(cell):
     if cell in ('TRUE', 'FALSE'):
         return cell == 'TRUE'
     if cell[:1] in '[{':
-        return json.loads(cell)
+        try:
+            return json.loads(cell)
+        except json.JSONDecodeError:
+            return cell  # free text that happens to start with [ or {
     if re.fullmatch(r'-?\d+', cell):
         return int(cell)
     return cell
@@ -93,6 +109,7 @@ def main():
     else:
         sys.exit('STOP: --columns needs aliases (new objects) or uuid (PATCH)')
     found, mism, audits, missing, audit_fail = {}, [], {}, [], []
+    handed, keys = 0, []
     with open(a.paste) as f:
         lines = [l.rstrip('\r\n') for l in f]
     for n, line in enumerate(lines, 1):
@@ -105,7 +122,12 @@ def main():
         key = row.get(keycol, '').lstrip("'")
         if not key:
             sys.exit(f'STOP: line {n} has no {keycol}')
-        alias = json.loads(key)[0] if keycol == 'aliases' else key
+        try:
+            alias = json.loads(key)[0] if keycol == 'aliases' else key
+        except (json.JSONDecodeError, IndexError, TypeError):
+            sys.exit(f'STOP: line {n}: aliases cell {key!r} is not a JSON list')
+        handed += 1
+        keys.append(alias)
         o = by_id(alias)
         if '_err' in o:
             missing.append((alias, o['_err']))
@@ -132,7 +154,11 @@ def main():
             for lvl, items in r.get('audit', {}).items():
                 for it in items:
                     audits.setdefault((lvl, it.get('category')), []).append(alias)
-    print(f'rows found {len(found)}, missing {len(missing)}, mismatches {len(mism)}')
+    dups = sorted({k for k in keys if keys.count(k) > 1})
+    print(f'rows handed over {handed}, found {len(found)}, missing {len(missing)}, '
+          f'mismatches {len(mism)}')
+    if dups:
+        print(f'DUPLICATE rows for {len(dups)} key(s): {", ".join(dups[:10])}')
     for m in missing[:20]:
         print('MISSING', *m)
     for m in mism[:40]:
@@ -147,7 +173,7 @@ def main():
         print(f'AUDIT {lvl} "{cat}" on {len(al)}, e.g. {al[0]}')
     if a.uuid_map:
         json.dump(found, open(a.uuid_map, 'w'), indent=1)
-    sys.exit(1 if missing or mism else 0)
+    sys.exit(1 if missing or mism or dups or audit_fail else 0)
 
 
 if __name__ == '__main__':
