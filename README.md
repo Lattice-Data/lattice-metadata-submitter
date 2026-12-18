@@ -123,3 +123,7 @@ Color and style represents a type of property.
 ## Developer notes
 
 See [`DEV.md`](docs/DEV.md) for details how to maintain this tool.
+
+## Claude Code skill
+
+[`.claude/skills/lattice-order-submission/`](.claude/skills/lattice-order-submission/SKILL.md) is a Claude Code skill for submitting a BCP sequencing order through this sheet: it prepares paste-ready rows tab by tab from S3 and the lab's metadata, and checks production after each POST. Its scripts are read-only (S3 via the `aws` CLI, production via GET with `LATTICE_ACCESS_KEY_ID` / `LATTICE_SECRET_ACCESS_KEY`); the person using the sheet still does every Validate and POST.
