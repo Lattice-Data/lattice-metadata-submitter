@@ -279,7 +279,9 @@ branch, so don't switch it: `git fetch origin main`, then
 `<scratchpad>/lt_main/bcp/`. On -52 this gave the same FASTQ rows as the worktree.
 
 **Rows come from `scripts/build_rows.py`**, not hand-written code. Run
-`file_extract` first, save the tab's header row (as the user pasted it) to a file,
+`file_extract` first, save the tab's whole header row (as the user pasted it, from
+column A: `#response`, `#response_time`, `uuid`, `aliases`, ...; the script stops
+without `uuid` before `aliases`, since it can't place the paste cell) to a file,
 then (paths are relative to the repo root):
 
 ```
@@ -299,9 +301,12 @@ python3 -I .claude/skills/lattice-order-submission/scripts/build_rows.py library
   script:
   - every file is under the order prefix; no alias appears twice
   - one STARsolo run folder per GroupID, and that folder has `resolved_run.txt`
-  - `fastq` and `sets`: each FASTQ is the exact R1 / R2 STARsolo read, from the
-    folder it read (`library_id`: `raw/` or `trimmed/`); one R1 and one R2 per
-    set; R1 = R2 read counts
+  - `fastq` and `sets`: each FASTQ is an R1 / R2 STARsolo read (from `r1_files` /
+    `r2_files`, parsed as `file_extract` does: comma- or space-separated, paths
+    cut to the file name), from the folder it read (`library_id`: `raw/` or
+    `trimmed/`; with no usable `library_id` it warns, and stops if the name is
+    in two folders); each set is a pair STARsolo read together; one R1 and one
+    R2 per set; R1 = R2 read counts
   - `matrix`: the h5 is `<GroupID>/processed/starsolo/<that run>/h5/filtered_feature_bc_matrix.h5`,
     and `derived_from` matches `resolved_run.txt`
   - sizes match S3, FULL_OBJECT checksums, the apostrophe on `+`/`=` checksums,
@@ -310,6 +315,11 @@ python3 -I .claude/skills/lattice-order-submission/scripts/build_rows.py library
   Any failure stops it without writing. A FASTQ or set whose GroupID has no
   STARsolo run stops it too; `--allow-missing-run` builds it anyway (ask first).
   `library` builds rows only for GroupIDs with a STARsolo run and warns about the rest.
+  No value may hold a tab or line break (it would break the row).
+- A run that pooled several FASTQ pairs (top-up sequencing, sometimes from a
+  sibling order) is accepted with a WARN: `derived_from` lists every file, and
+  files from another order must already be on production before the matrix is
+  posted. Tell the user; the library comment names only the first file's run and barcode.
 - The vendor named in the library comment and the mfs description comes from the
   bucket name (`czi-novogene` gives Novogene); pass `--vendor` for any other bucket.
 - Aliases default to the Gillis -36 pattern. For another lab pass templates:
@@ -322,7 +332,8 @@ python3 -I .claude/skills/lattice-order-submission/scripts/build_rows.py library
 - `matrix` requires `--genome-assembly` and `--reference` (the text after
   "Reference: "); `mfs` takes `--mfs-description` (default "… (<n> samples)").
   Other defaults: `--platform "Ultima Genomics UG 100"`, `--pilot false`,
-  `--technology EFO:0022604`.
+  `--technology EFO:0022604` with `--technology-label "10x 3' v4"` (the label
+  goes into the library description; change both together).
 - Tested 2026-12-18 by regenerating all five -52 file tabs: identical to what was
   posted. Donor and tissue rows are not covered: they depend on the lab's sheet.
 
@@ -395,7 +406,8 @@ may return a gateway 502 even though it committed; check by alias before retryin
    paste file exactly as handed over: it strips the apostrophe from `'+...` cells
    itself. It ends with `audits: none on N objects`, `AUDIT` lines, or
    `audits: check FAILED`; anything else means the audit check didn't run. It
-   exits 1 on a missing row, a mismatch, a duplicate row or a failed audit check;
+   stops on an empty paste file, and exits 1 on a missing row, a mismatch, a
+   duplicate row or a failed audit check;
    audits themselves don't change the exit code (some ERRORs are expected, see
    below), so read them.
 4. Read the audits (`frame=audit` or the `audit` key on the default frame). ERROR

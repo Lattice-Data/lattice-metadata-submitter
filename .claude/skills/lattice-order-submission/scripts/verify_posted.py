@@ -9,7 +9,9 @@ The paste file has no header; --columns names its columns in order. Use the
 `columns (for verify_posted.py --columns)` line build_rows.py prints. For a new
 object the list starts at `aliases`; for a "PATCH selected columns" correction it
 starts with `uuid`, and objects are looked up by uuid. Columns that are blank or
-start with # are ignored. Empty cells are not compared. Links (lab:alias values and /type/id/ paths) are
+start with # are ignored. Empty cells are not compared: the sheet never sends
+them (functions/Sheet.js rowDataToJson skips ""), so they can't have set or
+cleared anything. Links (lab:alias values and /type/id/ paths) are
 resolved to uuids on both sides, so list order and link style don't matter.
 """
 import argparse, base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
@@ -134,7 +136,9 @@ def main():
             continue
         found[alias] = o['uuid']
         for k, cell in row.items():
-            if k in ('aliases', 'uuid') or cell == '':
+            if k in ('aliases', 'uuid'):
+                continue
+            if cell == '':
                 continue
             exp = parse_cell(cell)
             got = o.get(k)
@@ -154,6 +158,8 @@ def main():
             for lvl, items in r.get('audit', {}).items():
                 for it in items:
                     audits.setdefault((lvl, it.get('category')), []).append(alias)
+    if handed == 0:
+        sys.exit(f'STOP: {a.paste} has no rows; nothing was checked')
     dups = sorted({k for k in keys if keys.count(k) > 1})
     print(f'rows handed over {handed}, found {len(found)}, missing {len(missing)}, '
           f'mismatches {len(mism)}')

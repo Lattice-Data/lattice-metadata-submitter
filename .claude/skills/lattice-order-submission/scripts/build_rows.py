@@ -80,8 +80,9 @@ class Order:
                 die(f'STARsolo run folder without star/resolved_run.txt for {norun}')
             self._runs = {}
             for g, (run, k) in sorted(found.items()):
-                txt = self.get_text(k)
-                f = dict(l.strip().split('=', 1) for l in txt.splitlines() if '=' in l)
+                f = parse_resolved_run(self.get_text(k))
+                if not f['r1'] or len(f['r1']) != len(f['r2']):
+                    die(f"{k}: r1_files {f['r1']} and r2_files {f['r2']} don't pair up")
                 self._runs[g] = {'run': run, 'key': k, **f}
         return self._runs
 
@@ -104,6 +105,25 @@ class Order:
         if typ != 'FULL_OBJECT':
             die(f'{key}: checksum type {typ}, expected FULL_OBJECT')
         return int(size), crc
+
+
+def parse_resolved_run(text):
+    """key=value lines, read the way lattice-tools file_extract reads them.
+
+    Names and values are stripped; r1_files / r2_files become lists 'r1' / 'r2' of
+    FASTQ basenames (comma- or space-separated; a path is cut to its basename),
+    which is what FASTQ aliases are built from. A run that pooled FASTQs from
+    sibling orders lists several files per read.
+    """
+    f = {}
+    for line in text.splitlines():
+        if '=' in line:
+            name, value = line.split('=', 1)
+            f[name.strip()] = value.strip()
+    for read in ('r1', 'r2'):
+        f[read] = [e.rsplit('/', 1)[-1] for e in f.get(f'{read}_files', '').replace(',', ' ').split()
+                   if e.rsplit('/', 1)[-1]]
+    return f
 
 
 def key_of(order, s3_uri):
@@ -163,13 +183,23 @@ def check_starsolo_input(a, order, g, read, x, what):
                 'checked; pass --allow-missing-run to build it anyway')
         print(f'WARN {what}: GroupID {g} has no STARsolo run; files not cross-checked', file=sys.stderr)
         return
-    want = r.get('r1_files' if read == 'R1' else 'r2_files')
-    if x['filename'] != want:
-        die(f"{what}: {read} is {x['filename']}, but STARsolo read {want} as {read}")
+    want = r['r1' if read == 'R1' else 'r2']
+    if x['filename'] not in want:
+        die(f"{what}: {read} is {x['filename']}, but STARsolo read {', '.join(want)} as {read}")
     lib = r.get('library_id')
-    folder = key_of(order, x['s3_uri'])[len(order.prefix):].split('/')[1:2]
-    if lib in ('raw', 'trimmed') and folder != [lib]:
-        die(f"{what}: {x['s3_uri']} is not in {g}/{lib}/, the folder STARsolo read")
+    rel = key_of(order, x['s3_uri'])[len(order.prefix):].split('/')
+    if lib in ('raw', 'trimmed'):
+        if rel[1:2] != [lib]:
+            die(f"{what}: {x['s3_uri']} is not in {g}/{lib}/, the folder STARsolo read")
+        return
+    # No usable library_id: only safe if the file name exists in one folder of the GroupID.
+    twins = sorted(k for k in order.keys if k.startswith(f'{order.prefix}{g}/')
+                   and k.rsplit('/', 1)[-1] == x['filename'] and '/processed/' not in k)
+    if len(twins) > 1:
+        die(f"{what}: resolved_run.txt has library_id {lib!r}, and {x['filename']} exists in "
+            f'{len(twins)} folders ({", ".join(twins)}), so which one STARsolo read is unknown')
+    print(f"WARN {what}: resolved_run.txt has library_id {lib!r}; folder not checked "
+          '(the file name is unique within the GroupID)', file=sys.stderr)
 
 
 def build_library(a, order):
@@ -182,7 +212,10 @@ def build_library(a, order):
               f'{", ".join(skipped)}', file=sys.stderr)
     rows = []
     for g, r in runs.items():
-        run, bc = run_barcode(r.get('r1_files', ''))
+        if len(r['r1']) > 1:
+            print(f"WARN {g}: STARsolo pooled {len(r['r1'])} FASTQ pairs; run/barcode in the comment "
+                  'come from the first', file=sys.stderr)
+        run, bc = run_barcode(r['r1'][0])
         com = f'{vendor_of(a, order)} order {order.order}' + (f'; Ultima run {run}, barcode {bc}' if run else '')
         rows.append({
             'aliases': [a.library_alias.format(lab=a.lab, sample=g)],
@@ -246,7 +279,6 @@ def check_pairs(fq):
 
 def build_sets(a, order):
     fq = read_tsv(a.fastq_tsv, 'fastq-tsv')
-    runs = order.runs()
     rows = []
     for alias, d in check_pairs(fq).items():
         g = group_of(order, d['R1']['s3_uri'])
@@ -254,6 +286,10 @@ def build_sets(a, order):
             die(f'{alias}: R1 and R2 are in different GroupIDs')
         for read in ('R1', 'R2'):
             check_starsolo_input(a, order, g, read, d[read], alias)
+        r = order.runs().get(g)
+        if r and r['r2'][r['r1'].index(d['R1']['filename'])] != d['R2']['filename']:
+            die(f"{alias}: STARsolo paired {d['R1']['filename']} with "
+                f"{r['r2'][r['r1'].index(d['R1']['filename'])]}, not {d['R2']['filename']}")
         trimmed = '/trimmed/' in d['R1']['s3_uri']
         run, _ = run_barcode(d['R1']['filename'])
         if a.set_comment is not None:
@@ -297,9 +333,16 @@ def build_matrix(a, order):
         if key_of(order, x['s3_uri']) != want:
             die(f"{g}: matrix {x['s3_uri']} is not the STARsolo filtered matrix of run {r['run']} "
                 f'(expected s3://{order.bucket}/{want})')
-        exp = [f"{a.lab}:{r['r1_files']}", f"{a.lab}:{r['r2_files']}"]
-        if json.loads(x['derived_from']) != exp:
+        exp = [f'{a.lab}:{n}' for n in r['r1'] + r['r2']]
+        try:
+            got = json.loads(x['derived_from'])
+        except (json.JSONDecodeError, TypeError):
+            die(f"{g}: derived_from {x.get('derived_from')!r} is not a JSON list")
+        if not isinstance(got, list) or sorted(got) != sorted(exp):
             die(f'{g}: derived_from {x["derived_from"]} != resolved_run {exp}')
+        if len(r['r1']) > 1:
+            print(f"WARN {g}: STARsolo pooled {len(r['r1'])} FASTQ pairs; derived_from lists all "
+                  f'{len(exp)}, and any from another order must already be on production', file=sys.stderr)
         key = key_of(order, x['s3_uri'])
         size, crc = order.head(key)
         if str(size) != x['size_bytes']:
@@ -327,7 +370,7 @@ def build_matrix(a, order):
             'file_size': size,
             's3_uri': x['s3_uri'],
             'crc64nvme_base64': sheet_cell(crc),
-            'derived_from': exp,
+            'derived_from': got,
             'observation_count': x['observation_count'],
             'feature_counts': json.loads(x['feature_counts']),
             'md5sum': x['md5sum'],
@@ -359,9 +402,10 @@ def col_letter(i):
 
 
 def fmt(v):
-    if isinstance(v, (list, dict)):
-        return json.dumps(v)
-    return str(v)
+    s = json.dumps(v) if isinstance(v, (list, dict)) else str(v)
+    if any(c in s for c in '\t\r\n'):
+        die(f'a value holds a tab or line break, which would break the row: {s[:80]!r}')
+    return s
 
 
 def main():
@@ -396,6 +440,9 @@ def main():
     if 'aliases' not in header:
         die('header has no aliases column')
     start = header.index('aliases')
+    if 'uuid' not in header[:start]:
+        die('the header has no uuid column before aliases; save the whole header row from '
+            'column A (#response, #response_time, uuid, aliases, ...), so the paste cell is right')
     # Every column from aliases on stays, so the pasted block lines up with the tab;
     # columns the script doesn't fill (blank, #note, ...) are written empty.
     cols = [h for h in header[start:]]
@@ -415,9 +462,9 @@ def main():
     unknown = made - set(cols)
     if unknown:
         die(f'the tab has no column for {sorted(unknown)}; check the header')
+    lines = ['\t'.join(fmt(r.get(c, '')) for c in cols) + '\n' for r in rows]  # may STOP: before writing
     with open(a.output, 'w') as f:
-        for r in rows:
-            f.write('\t'.join(fmt(r.get(c, '')) for c in cols) + '\n')
+        f.writelines(lines)
     apos = [r['aliases'][0] for r in rows if str(r.get('crc64nvme_base64', ''))[:1] == "'"]
     print(f'{a.kind}: {len(rows)} rows -> {a.output}; paste at {col_letter(start)}2')
     print(f'filled: {", ".join(c for c in cols if c in made)}')
